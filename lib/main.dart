@@ -269,7 +269,7 @@ class _OrganizerHomeState extends State<OrganizerHome> {
       _busy = true;
       _plan = null;
       _lastResult = null;
-      _status = 'Scanning library & reading audio tags…';
+      _status = 'Scanning folder…';
     });
 
     try {
@@ -305,12 +305,29 @@ class _OrganizerHomeState extends State<OrganizerHome> {
       final plan = ScanPlan(audioFiles.length);
       if (_config.cleanJunk) plan.junkToDelete.addAll(junkFiles);
 
+      // Group by file size FIRST so we only hash potential exact duplicates
+      final sizeCounts = <int, int>{};
+      final fileSizes = <String, int>{};
+      for (final file in audioFiles) {
+        final sz = await file.length();
+        fileSizes[file.path] = sz;
+        sizeCounts[sz] = (sizeCounts[sz] ?? 0) + 1;
+      }
+
       final hashSeen = <String, AudioEntry>{};
       final songSeen = <String, AudioEntry>{};
       final toMove = <String, (File, Directory)>{};
       final dirTargetMap = <String, Directory>{};
 
+      int processed = 0;
       for (final file in audioFiles) {
+        processed++;
+        if (processed % 25 == 0) {
+          setState(
+              () => _status = 'Reading tags ($processed / ${audioFiles.length})…');
+          await Future.delayed(Duration.zero);
+        }
+
         String? artist, album, title;
         int bitrate = 0;
 
@@ -354,8 +371,12 @@ class _OrganizerHomeState extends State<OrganizerHome> {
         final destDir = Directory(
             '${root.path}${Platform.pathSeparator}$targetArtist${Platform.pathSeparator}$targetAlbum');
 
-        final size = await file.length();
-        final hash = _config.deleteDuplicates ? await _sha256(file) : file.path;
+        final size = fileSizes[file.path]!;
+        // ONLY compute SHA-256 if another file has the exact same size
+        final needsHash =
+            _config.deleteDuplicates && (sizeCounts[size] ?? 0) > 1;
+        final hash =
+            needsHash ? await _sha256(file) : 'size:$size:${file.path}';
 
         final entry = AudioEntry(
           file: file,
@@ -369,7 +390,7 @@ class _OrganizerHomeState extends State<OrganizerHome> {
         );
 
         if (_config.deleteDuplicates) {
-          if (hashSeen.containsKey(hash)) {
+          if (needsHash && hashSeen.containsKey(hash)) {
             plan.dupesToDelete.add(file);
             continue;
           }
@@ -381,7 +402,7 @@ class _OrganizerHomeState extends State<OrganizerHome> {
               plan.dupesToDelete.add(existing.file);
               toMove.remove(existing.file.path);
               songSeen[sKey] = entry;
-              hashSeen[hash] = entry;
+              if (needsHash) hashSeen[hash] = entry;
               toMove[file.path] = (file, destDir);
               dirTargetMap[file.parent.path] = destDir;
             } else {
@@ -390,7 +411,7 @@ class _OrganizerHomeState extends State<OrganizerHome> {
             continue;
           }
           songSeen[sKey] = entry;
-          hashSeen[hash] = entry;
+          if (needsHash) hashSeen[hash] = entry;
         }
 
         toMove[file.path] = (file, destDir);
@@ -414,6 +435,7 @@ class _OrganizerHomeState extends State<OrganizerHome> {
                 '${targetDir.path}${Platform.pathSeparator}${_baseName(cFile.path)}');
             if (cFile.path == dest.path) continue;
             if (dest.existsSync() &&
+                await cFile.length() == await dest.length() &&
                 await _sha256(cFile) == await _sha256(dest)) {
               plan.dupesToDelete.add(cFile);
             } else {
