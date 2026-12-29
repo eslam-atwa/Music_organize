@@ -1,8 +1,10 @@
+import 'dart:convert';
 import 'dart:io';
 import 'package:audio_metadata_reader/audio_metadata_reader.dart';
 import 'package:crypto/crypto.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
 import 'package:permission_handler/permission_handler.dart';
 
 void main() => runApp(const MusicOrganizerApp());
@@ -26,7 +28,7 @@ class MusicOrganizerApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Music Organizer',
+      title: 'Music organizer',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         useMaterial3: true,
@@ -166,6 +168,7 @@ class _OrganizerHomeState extends State<OrganizerHome> {
   final _config = OrganizerConfig();
   final _ignoredCtrl = TextEditingController();
   final _junkCtrl = TextEditingController();
+  final _bcUrlCtrl = TextEditingController();
 
   String? _selectedDir;
   bool _busy = false;
@@ -184,6 +187,7 @@ class _OrganizerHomeState extends State<OrganizerHome> {
   void dispose() {
     _ignoredCtrl.dispose();
     _junkCtrl.dispose();
+    _bcUrlCtrl.dispose();
     super.dispose();
   }
 
@@ -204,6 +208,15 @@ class _OrganizerHomeState extends State<OrganizerHome> {
         .replaceAll(RegExp(r'^[. ]+|[. ]+$'), '');
     if (cleaned.isEmpty) return 'Unknown';
     return cleaned.length > 120 ? cleaned.substring(0, 120) : cleaned;
+  }
+
+  String _unescapeHtml(String input) {
+    return input
+        .replaceAll('&quot;', '"')
+        .replaceAll('&#39;', "'")
+        .replaceAll('&amp;', '&')
+        .replaceAll('&lt;', '<')
+        .replaceAll('&gt;', '>');
   }
 
   String _normKey(String text) => text
@@ -257,6 +270,206 @@ class _OrganizerHomeState extends State<OrganizerHome> {
         _lastResult = null;
         _status = 'Ready to scan';
       });
+    }
+  }
+
+  void _openBandcampSheet() {
+    if (_selectedDir == null) {
+      setState(() => _status = 'Select a destination folder first');
+      return;
+    }
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: AppPalette.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (ctx) {
+        return Padding(
+          padding: EdgeInsets.fromLTRB(
+              20, 14, 20, MediaQuery.of(ctx).viewInsets.bottom + 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Center(
+                child: Container(
+                  width: 36,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: AppPalette.border,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 16),
+              const Text(
+                'Bandcamp Downloader',
+                style: TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: 0.2),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                'Saves to Artist - Year - Album/01 - Track.mp3',
+                style: TextStyle(
+                    fontSize: 12, color: AppPalette.textSecondary),
+              ),
+              const SizedBox(height: 14),
+              TextField(
+                controller: _bcUrlCtrl,
+                autofocus: true,
+                keyboardType: TextInputType.url,
+                style: const TextStyle(fontSize: 13),
+                decoration: InputDecoration(
+                  hintText: 'https://artist.bandcamp.com/album/...',
+                  hintStyle:
+                      const TextStyle(color: AppPalette.textSecondary),
+                  filled: true,
+                  fillColor: AppPalette.surfaceElevated,
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(14),
+                    borderSide: const BorderSide(color: AppPalette.border),
+                  ),
+                  enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(14),
+                    borderSide: const BorderSide(color: AppPalette.border),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 14),
+              _pillButton(
+                icon: Icons.download_rounded,
+                label: 'Download Album',
+                onTap: () {
+                  final url = _bcUrlCtrl.text.trim();
+                  Navigator.pop(ctx);
+                  if (url.isNotEmpty) {
+                    _downloadBandcamp(url);
+                  }
+                },
+                primary: true,
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Future<void> _downloadBandcamp(String rawUrl) async {
+    if (_selectedDir == null) return;
+    final uri = Uri.tryParse(rawUrl);
+    if (uri == null || !uri.hasScheme || !uri.host.contains('bandcamp.com')) {
+      setState(() => _status = 'Please enter a valid Bandcamp URL');
+      return;
+    }
+
+    setState(() {
+      _busy = true;
+      _plan = null;
+      _lastResult = null;
+      _status = 'Fetching Bandcamp page…';
+    });
+
+    try {
+      final resp = await http.get(
+        uri,
+        headers: const {'User-Agent': 'Mozilla/5.0 (Android) MusicOrganizer/1.0'},
+      );
+      if (resp.statusCode != 200) {
+        throw Exception('HTTP ${resp.statusCode} while loading page');
+      }
+      final html = resp.body;
+
+      // Parse data-tralbum JSON from HTML
+      final tralbumMatch =
+          RegExp(r'data-tralbum="([^"]+)"').firstMatch(html);
+      if (tralbumMatch == null) {
+        throw Exception('Could not find album/track data on this page');
+      }
+      final tralbumJson = _unescapeHtml(tralbumMatch.group(1)!);
+      final data = jsonDecode(tralbumJson) as Map<String, dynamic>;
+
+      final current = data['current'] as Map<String, dynamic>? ?? {};
+      final artist = _sanitize((data['artist'] ?? 'Unknown Artist').toString());
+      final album = _sanitize((current['title'] ?? 'Unknown Album').toString());
+
+      String year = '';
+      final releaseDate = (current['release_date'] ?? data['album_release_date'] ?? '').toString();
+      final yearMatch = RegExp(r'(\d{4})').firstMatch(releaseDate);
+      if (yearMatch != null) year = yearMatch.group(1)!;
+
+      final folderName = year.isNotEmpty
+          ? _sanitize('$artist - $year - $album')
+          : _sanitize('$artist - $album');
+
+      final destDir = Directory(
+          '${_selectedDir!}${Platform.pathSeparator}$folderName');
+      await destDir.create(recursive: true);
+
+      // Download cover art if available
+      final ogImgMatch = RegExp(
+        r'<meta\s+property="og:image"\s+content="([^"]+)"',
+        caseSensitive: false,
+      ).firstMatch(html);
+      if (ogImgMatch != null) {
+        setState(() => _status = 'Downloading cover art…');
+        final imgUrl = ogImgMatch.group(1)!;
+        final imgResp = await http.get(Uri.parse(imgUrl));
+        if (imgResp.statusCode == 200) {
+          final coverFile =
+              File('${destDir.path}${Platform.pathSeparator}cover.jpg');
+          await coverFile.writeAsBytes(imgResp.bodyBytes);
+        }
+      }
+
+      // Download tracks
+      final trackInfo = (data['trackinfo'] as List<dynamic>? ?? []);
+      int saved = 0;
+      int skipped = 0;
+
+      for (int i = 0; i < trackInfo.length; i++) {
+        final t = trackInfo[i] as Map<String, dynamic>;
+        final fileMap = t['file'] as Map<String, dynamic>?;
+        final streamUrl = fileMap?['mp3-128']?.toString();
+        if (streamUrl == null || streamUrl.isEmpty) {
+          skipped++;
+          continue;
+        }
+
+        final numRaw = t['track_num'] ?? (i + 1);
+        final numStr = numRaw.toString().padLeft(2, '0');
+        final title = _sanitize((t['title'] ?? 'Track $numStr').toString());
+        final outFile = File(
+            '${destDir.path}${Platform.pathSeparator}$numStr - $title.mp3');
+
+        setState(() => _status =
+            'Downloading ($numStr / ${trackInfo.length}): $title…');
+
+        final fullUrl =
+            streamUrl.startsWith('//') ? 'https:$streamUrl' : streamUrl;
+        final audioResp = await http.get(Uri.parse(fullUrl));
+        if (audioResp.statusCode == 200) {
+          await outFile.writeAsBytes(audioResp.bodyBytes);
+          saved++;
+        } else {
+          skipped++;
+        }
+      }
+
+      _bcUrlCtrl.clear();
+      setState(() {
+        _status = 'Download complete';
+        _lastResult =
+            'Saved $saved track(s)${skipped > 0 ? ' ($skipped skipped)' : ''} to "$folderName". Rescan in Poweramp to refresh.';
+      });
+    } catch (e) {
+      setState(() => _status = 'Bandcamp error: $e');
+    } finally {
+      setState(() => _busy = false);
     }
   }
 
@@ -323,8 +536,8 @@ class _OrganizerHomeState extends State<OrganizerHome> {
       for (final file in audioFiles) {
         processed++;
         if (processed % 25 == 0) {
-          setState(
-              () => _status = 'Reading tags ($processed / ${audioFiles.length})…');
+          setState(() =>
+              _status = 'Reading tags ($processed / ${audioFiles.length})…');
           await Future.delayed(Duration.zero);
         }
 
@@ -372,7 +585,6 @@ class _OrganizerHomeState extends State<OrganizerHome> {
             '${root.path}${Platform.pathSeparator}$targetArtist${Platform.pathSeparator}$targetAlbum');
 
         final size = fileSizes[file.path]!;
-        // ONLY compute SHA-256 if another file has the exact same size
         final needsHash =
             _config.deleteDuplicates && (sizeCounts[size] ?? 0) > 1;
         final hash =
@@ -677,7 +889,7 @@ class _OrganizerHomeState extends State<OrganizerHome> {
             center: Alignment(0, -0.75),
             radius: 1.05,
             colors: [
-              Color(0xFF231B12), // Subtle warm vinyl/amber glow at top
+              Color(0xFF231B12),
               AppPalette.bg,
             ],
           ),
@@ -688,7 +900,6 @@ class _OrganizerHomeState extends State<OrganizerHome> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                // Top Bar
                 Row(
                   children: [
                     Container(
@@ -719,6 +930,17 @@ class _OrganizerHomeState extends State<OrganizerHome> {
                     ),
                     const Spacer(),
                     IconButton(
+                      onPressed: _busy ? null : _openBandcampSheet,
+                      icon: const Icon(Icons.download_rounded,
+                          color: AppPalette.textPrimary),
+                      tooltip: 'Bandcamp Downloader',
+                      style: IconButton.styleFrom(
+                        backgroundColor: AppPalette.surface,
+                        side: const BorderSide(color: AppPalette.border),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    IconButton(
                       onPressed: _openSettings,
                       icon: const Icon(Icons.tune_rounded,
                           color: AppPalette.textPrimary),
@@ -733,7 +955,6 @@ class _OrganizerHomeState extends State<OrganizerHome> {
 
                 const Spacer(flex: 1),
 
-                // Center Emblem (Subtle Poweramp-inspired dial/art circle)
                 Center(
                   child: Container(
                     width: 148,
@@ -774,7 +995,6 @@ class _OrganizerHomeState extends State<OrganizerHome> {
 
                 const SizedBox(height: 24),
 
-                // Folder Title & Status
                 Text(
                   folderLabel,
                   textAlign: TextAlign.center,
@@ -798,7 +1018,6 @@ class _OrganizerHomeState extends State<OrganizerHome> {
 
                 const Spacer(flex: 1),
 
-                // Hardware-style Readout Strip
                 if (plan != null)
                   Container(
                     padding: const EdgeInsets.symmetric(
@@ -852,7 +1071,6 @@ class _OrganizerHomeState extends State<OrganizerHome> {
 
                 const SizedBox(height: 18),
 
-                // Bottom Action Pills
                 Row(
                   children: [
                     Expanded(
