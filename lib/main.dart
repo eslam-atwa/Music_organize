@@ -394,7 +394,8 @@ class _OrganizerHomeState extends State<OrganizerHome> {
                   final url = _urlCtrl.text.trim();
                   Navigator.pop(ctx);
                   if (url.isEmpty) return;
-                  if (url.contains('youtube.com') || url.contains('youtu.be')) {
+                  if (url.toLowerCase().contains('youtube.com') ||
+                      url.toLowerCase().contains('youtu.be')) {
                     _downloadYouTube(url);
                   } else {
                     _downloadBandcamp(url);
@@ -411,7 +412,10 @@ class _OrganizerHomeState extends State<OrganizerHome> {
 
   Future<void> _downloadBandcamp(String rawUrl) async {
     if (_selectedDir == null) return;
-    final uri = Uri.tryParse(rawUrl);
+    final trimmed = rawUrl.trim();
+    final normalized =
+        trimmed.startsWith('http') ? trimmed : 'https://$trimmed';
+    final uri = Uri.tryParse(normalized);
     if (uri == null || !uri.hasScheme || !uri.host.contains('bandcamp.com')) {
       setState(() => _status = 'Please enter a valid Bandcamp or YouTube URL');
       return;
@@ -470,11 +474,14 @@ class _OrganizerHomeState extends State<OrganizerHome> {
       if (ogImgMatch != null) {
         setState(() => _status = 'Downloading cover art…');
         final imgUrl = ogImgMatch.group(1)!;
-        final imgResp = await http.get(Uri.parse(imgUrl));
-        if (imgResp.statusCode == 200) {
-          final coverFile =
-              File('${destDir.path}${Platform.pathSeparator}cover.jpg');
-          await coverFile.writeAsBytes(imgResp.bodyBytes);
+        final imgUri = Uri.tryParse(imgUrl);
+        if (imgUri != null && imgUri.hasScheme && imgUri.host.isNotEmpty) {
+          final imgResp = await http.get(imgUri);
+          if (imgResp.statusCode == 200) {
+            final coverFile =
+                File('${destDir.path}${Platform.pathSeparator}cover.jpg');
+            await coverFile.writeAsBytes(imgResp.bodyBytes);
+          }
         }
       }
 
@@ -535,6 +542,10 @@ class _OrganizerHomeState extends State<OrganizerHome> {
 
   Future<void> _downloadYouTube(String rawUrl) async {
     if (_selectedDir == null) return;
+    final trimmed = rawUrl.trim();
+    final normalizedUrl =
+        trimmed.startsWith('http') ? trimmed : 'https://$trimmed';
+
     setState(() {
       _busy = true;
       _plan = null;
@@ -544,11 +555,11 @@ class _OrganizerHomeState extends State<OrganizerHome> {
 
     final yt = YoutubeExplode();
     try {
-      final isPlaylist =
-          rawUrl.contains('list=') && !rawUrl.contains('watch?v=');
+      final isPlaylist = normalizedUrl.contains('list=') &&
+          !normalizedUrl.contains('watch?v=');
 
       if (isPlaylist) {
-        final playlist = await yt.playlists.get(rawUrl);
+        final playlist = await yt.playlists.get(normalizedUrl);
         final folderName = _sanitize(playlist.title);
         final destDir =
             Directory('${_selectedDir!}${Platform.pathSeparator}$folderName');
@@ -578,11 +589,16 @@ class _OrganizerHomeState extends State<OrganizerHome> {
           await fileStream.close();
 
           if (i == 0) {
-            final imgResp =
-                await http.get(Uri.parse(v.thumbnails.highResUrl));
-            if (imgResp.statusCode == 200) {
-              await File('${destDir.path}${Platform.pathSeparator}cover.jpg')
-                  .writeAsBytes(imgResp.bodyBytes);
+            final thumbUrl = v.thumbnails.highResUrl;
+            final thumbUri = Uri.tryParse(thumbUrl);
+            if (thumbUri != null &&
+                thumbUri.hasScheme &&
+                thumbUri.host.isNotEmpty) {
+              final imgResp = await http.get(thumbUri);
+              if (imgResp.statusCode == 200) {
+                await File('${destDir.path}${Platform.pathSeparator}cover.jpg')
+                    .writeAsBytes(imgResp.bodyBytes);
+              }
             }
           }
           saved++;
@@ -595,7 +611,7 @@ class _OrganizerHomeState extends State<OrganizerHome> {
               'Saved $saved track(s) + cover.jpg to "$folderName". Rescan in Poweramp.';
         });
       } else {
-        final video = await yt.videos.get(rawUrl);
+        final video = await yt.videos.get(normalizedUrl);
         final artist = _sanitize(video.author);
         final title = _sanitize(video.title);
         final folderName = _sanitize('$artist - $title');
@@ -604,11 +620,16 @@ class _OrganizerHomeState extends State<OrganizerHome> {
         await destDir.create(recursive: true);
 
         setState(() => _status = 'Downloading cover art…');
-        final imgResp =
-            await http.get(Uri.parse(video.thumbnails.highResUrl));
-        if (imgResp.statusCode == 200) {
-          await File('${destDir.path}${Platform.pathSeparator}cover.jpg')
-              .writeAsBytes(imgResp.bodyBytes);
+        final thumbUrl = video.thumbnails.highResUrl;
+        final thumbUri = Uri.tryParse(thumbUrl);
+        if (thumbUri != null &&
+            thumbUri.hasScheme &&
+            thumbUri.host.isNotEmpty) {
+          final imgResp = await http.get(thumbUri);
+          if (imgResp.statusCode == 200) {
+            await File('${destDir.path}${Platform.pathSeparator}cover.jpg')
+                .writeAsBytes(imgResp.bodyBytes);
+          }
         }
 
         setState(() => _status = 'Fetching audio stream…');
