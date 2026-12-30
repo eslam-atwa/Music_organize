@@ -1,11 +1,13 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 import 'package:audio_metadata_reader/audio_metadata_reader.dart';
 import 'package:crypto/crypto.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:permission_handler/permission_handler.dart';
+import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 
 void main() => runApp(const MusicOrganizerApp());
 
@@ -168,7 +170,7 @@ class _OrganizerHomeState extends State<OrganizerHome> {
   final _config = OrganizerConfig();
   final _ignoredCtrl = TextEditingController();
   final _junkCtrl = TextEditingController();
-  final _bcUrlCtrl = TextEditingController();
+  final _urlCtrl = TextEditingController();
 
   String? _selectedDir;
   bool _busy = false;
@@ -187,7 +189,7 @@ class _OrganizerHomeState extends State<OrganizerHome> {
   void dispose() {
     _ignoredCtrl.dispose();
     _junkCtrl.dispose();
-    _bcUrlCtrl.dispose();
+    _urlCtrl.dispose();
     super.dispose();
   }
 
@@ -242,6 +244,51 @@ class _OrganizerHomeState extends State<OrganizerHome> {
     return digest.toString();
   }
 
+  Uint8List _encodeId3v2Tag({
+    required String title,
+    required String artist,
+    required String album,
+    required String year,
+    required int trackNum,
+  }) {
+    final frames = <int>[];
+
+    void addTextFrame(String id, String value) {
+      if (value.isEmpty) return;
+      final textBytes = utf8.encode(value);
+      final payloadSize = 1 + textBytes.length;
+      frames.addAll(ascii.encode(id));
+      frames.addAll([
+        (payloadSize >> 24) & 0xFF,
+        (payloadSize >> 16) & 0xFF,
+        (payloadSize >> 8) & 0xFF,
+        payloadSize & 0xFF,
+      ]);
+      frames.addAll([0x00, 0x00]); // Flags
+      frames.add(0x03); // UTF-8
+      frames.addAll(textBytes);
+    }
+
+    addTextFrame('TIT2', title);
+    addTextFrame('TPE1', artist);
+    addTextFrame('TALB', album);
+    if (year.isNotEmpty) addTextFrame('TYER', year);
+    addTextFrame('TRCK', trackNum.toString());
+
+    final size = frames.length;
+    final header = <int>[
+      0x49, 0x44, 0x33, // "ID3"
+      0x03, 0x00, // Version 2.3.0
+      0x00, // Flags
+      (size >> 21) & 0x7F,
+      (size >> 14) & 0x7F,
+      (size >> 7) & 0x7F,
+      size & 0x7F,
+    ];
+
+    return Uint8List.fromList([...header, ...frames]);
+  }
+
   File _uniqueDest(Directory dir, String filename) {
     var candidate = File('${dir.path}${Platform.pathSeparator}$filename');
     if (!candidate.existsSync()) return candidate;
@@ -273,7 +320,7 @@ class _OrganizerHomeState extends State<OrganizerHome> {
     }
   }
 
-  void _openBandcampSheet() {
+  void _openDownloadSheet() {
     if (_selectedDir == null) {
       setState(() => _status = 'Select a destination folder first');
       return;
@@ -305,26 +352,26 @@ class _OrganizerHomeState extends State<OrganizerHome> {
               ),
               const SizedBox(height: 16),
               const Text(
-                'Bandcamp Downloader',
+                'Bandcamp / YouTube Downloader',
                 style: TextStyle(
                     fontSize: 18,
                     fontWeight: FontWeight.w600,
                     letterSpacing: 0.2),
               ),
               const SizedBox(height: 4),
-              Text(
-                'Saves to Artist - Year - Album/01 - Track.mp3',
+              const Text(
+                'Paste a Bandcamp album/track or YouTube video/playlist link',
                 style: TextStyle(
                     fontSize: 12, color: AppPalette.textSecondary),
               ),
               const SizedBox(height: 14),
               TextField(
-                controller: _bcUrlCtrl,
+                controller: _urlCtrl,
                 autofocus: true,
                 keyboardType: TextInputType.url,
                 style: const TextStyle(fontSize: 13),
                 decoration: InputDecoration(
-                  hintText: 'https://artist.bandcamp.com/album/...',
+                  hintText: 'https://bandcamp.com/... or https://youtube.com/...',
                   hintStyle:
                       const TextStyle(color: AppPalette.textSecondary),
                   filled: true,
@@ -342,11 +389,14 @@ class _OrganizerHomeState extends State<OrganizerHome> {
               const SizedBox(height: 14),
               _pillButton(
                 icon: Icons.download_rounded,
-                label: 'Download Album',
+                label: 'Download',
                 onTap: () {
-                  final url = _bcUrlCtrl.text.trim();
+                  final url = _urlCtrl.text.trim();
                   Navigator.pop(ctx);
-                  if (url.isNotEmpty) {
+                  if (url.isEmpty) return;
+                  if (url.contains('youtube.com') || url.contains('youtu.be')) {
+                    _downloadYouTube(url);
+                  } else {
                     _downloadBandcamp(url);
                   }
                 },
@@ -363,7 +413,7 @@ class _OrganizerHomeState extends State<OrganizerHome> {
     if (_selectedDir == null) return;
     final uri = Uri.tryParse(rawUrl);
     if (uri == null || !uri.hasScheme || !uri.host.contains('bandcamp.com')) {
-      setState(() => _status = 'Please enter a valid Bandcamp URL');
+      setState(() => _status = 'Please enter a valid Bandcamp or YouTube URL');
       return;
     }
 
@@ -384,7 +434,6 @@ class _OrganizerHomeState extends State<OrganizerHome> {
       }
       final html = resp.body;
 
-      // Parse data-tralbum JSON from HTML
       final tralbumMatch =
           RegExp(r'data-tralbum="([^"]+)"').firstMatch(html);
       if (tralbumMatch == null) {
@@ -394,11 +443,15 @@ class _OrganizerHomeState extends State<OrganizerHome> {
       final data = jsonDecode(tralbumJson) as Map<String, dynamic>;
 
       final current = data['current'] as Map<String, dynamic>? ?? {};
-      final artist = _sanitize((data['artist'] ?? 'Unknown Artist').toString());
-      final album = _sanitize((current['title'] ?? 'Unknown Album').toString());
+      final rawArtist = (data['artist'] ?? 'Unknown Artist').toString();
+      final rawAlbum = (current['title'] ?? 'Unknown Album').toString();
+      final artist = _sanitize(rawArtist);
+      final album = _sanitize(rawAlbum);
 
       String year = '';
-      final releaseDate = (current['release_date'] ?? data['album_release_date'] ?? '').toString();
+      final releaseDate =
+          (current['release_date'] ?? data['album_release_date'] ?? '')
+              .toString();
       final yearMatch = RegExp(r'(\d{4})').firstMatch(releaseDate);
       if (yearMatch != null) year = yearMatch.group(1)!;
 
@@ -406,11 +459,10 @@ class _OrganizerHomeState extends State<OrganizerHome> {
           ? _sanitize('$artist - $year - $album')
           : _sanitize('$artist - $album');
 
-      final destDir = Directory(
-          '${_selectedDir!}${Platform.pathSeparator}$folderName');
+      final destDir =
+          Directory('${_selectedDir!}${Platform.pathSeparator}$folderName');
       await destDir.create(recursive: true);
 
-      // Download cover art if available
       final ogImgMatch = RegExp(
         r'<meta\s+property="og:image"\s+content="([^"]+)"',
         caseSensitive: false,
@@ -426,7 +478,6 @@ class _OrganizerHomeState extends State<OrganizerHome> {
         }
       }
 
-      // Download tracks
       final trackInfo = (data['trackinfo'] as List<dynamic>? ?? []);
       int saved = 0;
       int skipped = 0;
@@ -441,34 +492,152 @@ class _OrganizerHomeState extends State<OrganizerHome> {
         }
 
         final numRaw = t['track_num'] ?? (i + 1);
-        final numStr = numRaw.toString().padLeft(2, '0');
-        final title = _sanitize((t['title'] ?? 'Track $numStr').toString());
+        final numInt = int.tryParse(numRaw.toString()) ?? (i + 1);
+        final numStr = numInt.toString().padLeft(2, '0');
+        final rawTitle = (t['title'] ?? 'Track $numStr').toString();
+        final title = _sanitize(rawTitle);
         final outFile = File(
             '${destDir.path}${Platform.pathSeparator}$numStr - $title.mp3');
 
         setState(() => _status =
-            'Downloading ($numStr / ${trackInfo.length}): $title…');
+            'Downloading ($numStr / ${trackInfo.length}): $rawTitle…');
 
         final fullUrl =
             streamUrl.startsWith('//') ? 'https:$streamUrl' : streamUrl;
         final audioResp = await http.get(Uri.parse(fullUrl));
         if (audioResp.statusCode == 200) {
-          await outFile.writeAsBytes(audioResp.bodyBytes);
+          final tagBytes = _encodeId3v2Tag(
+            title: rawTitle,
+            artist: rawArtist,
+            album: rawAlbum,
+            year: year,
+            trackNum: numInt,
+          );
+          await outFile.writeAsBytes([...tagBytes, ...audioResp.bodyBytes]);
           saved++;
         } else {
           skipped++;
         }
       }
 
-      _bcUrlCtrl.clear();
+      _urlCtrl.clear();
       setState(() {
         _status = 'Download complete';
         _lastResult =
-            'Saved $saved track(s)${skipped > 0 ? ' ($skipped skipped)' : ''} to "$folderName". Rescan in Poweramp to refresh.';
+            'Saved $saved track(s)${skipped > 0 ? ' ($skipped skipped)' : ''} to "$folderName" with ID3 tags. Rescan in Poweramp to refresh.';
       });
     } catch (e) {
       setState(() => _status = 'Bandcamp error: $e');
     } finally {
+      setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _downloadYouTube(String rawUrl) async {
+    if (_selectedDir == null) return;
+    setState(() {
+      _busy = true;
+      _plan = null;
+      _lastResult = null;
+      _status = 'Connecting to YouTube…';
+    });
+
+    final yt = YoutubeExplode();
+    try {
+      final isPlaylist =
+          rawUrl.contains('list=') && !rawUrl.contains('watch?v=');
+
+      if (isPlaylist) {
+        final playlist = await yt.playlists.get(rawUrl);
+        final folderName = _sanitize(playlist.title);
+        final destDir =
+            Directory('${_selectedDir!}${Platform.pathSeparator}$folderName');
+        await destDir.create(recursive: true);
+
+        final videos = await yt.playlists.getVideos(playlist.id).toList();
+        int saved = 0;
+
+        for (int i = 0; i < videos.length; i++) {
+          final v = videos[i];
+          final numStr = (i + 1).toString().padLeft(2, '0');
+          final safeTitle = _sanitize(v.title);
+          setState(() => _status =
+              'Downloading ($numStr / ${videos.length}): ${v.title}…');
+
+          final manifest = await yt.videos.streamsClient.getManifest(v.id);
+          final audioStreamInfo = manifest.audioOnly.withHighestBitrate();
+          final ext = audioStreamInfo.container.name;
+          final fileExt = ext == 'mp4' ? 'm4a' : ext;
+
+          final outFile = File(
+              '${destDir.path}${Platform.pathSeparator}$numStr - $safeTitle.$fileExt');
+          final stream = yt.videos.streamsClient.get(audioStreamInfo);
+          final fileStream = outFile.openWrite();
+          await stream.pipe(fileStream);
+          await fileStream.flush();
+          await fileStream.close();
+
+          if (i == 0) {
+            final imgResp =
+                await http.get(Uri.parse(v.thumbnails.highResUrl));
+            if (imgResp.statusCode == 200) {
+              await File('${destDir.path}${Platform.pathSeparator}cover.jpg')
+                  .writeAsBytes(imgResp.bodyBytes);
+            }
+          }
+          saved++;
+        }
+
+        _urlCtrl.clear();
+        setState(() {
+          _status = 'YouTube playlist complete';
+          _lastResult =
+              'Saved $saved track(s) + cover.jpg to "$folderName". Rescan in Poweramp.';
+        });
+      } else {
+        final video = await yt.videos.get(rawUrl);
+        final artist = _sanitize(video.author);
+        final title = _sanitize(video.title);
+        final folderName = _sanitize('$artist - $title');
+        final destDir =
+            Directory('${_selectedDir!}${Platform.pathSeparator}$folderName');
+        await destDir.create(recursive: true);
+
+        setState(() => _status = 'Downloading cover art…');
+        final imgResp =
+            await http.get(Uri.parse(video.thumbnails.highResUrl));
+        if (imgResp.statusCode == 200) {
+          await File('${destDir.path}${Platform.pathSeparator}cover.jpg')
+              .writeAsBytes(imgResp.bodyBytes);
+        }
+
+        setState(() => _status = 'Fetching audio stream…');
+        final manifest = await yt.videos.streamsClient.getManifest(video.id);
+        final audioStreamInfo = manifest.audioOnly.withHighestBitrate();
+        final ext = audioStreamInfo.container.name;
+        final fileExt = ext == 'mp4' ? 'm4a' : ext;
+
+        final outFile = File(
+            '${destDir.path}${Platform.pathSeparator}$artist - $title.$fileExt');
+        setState(() => _status = 'Downloading: ${video.title}…');
+
+        final stream = yt.videos.streamsClient.get(audioStreamInfo);
+        final fileStream = outFile.openWrite();
+        await stream.pipe(fileStream);
+        await fileStream.flush();
+        await fileStream.close();
+
+        _urlCtrl.clear();
+        setState(() {
+          _status = 'Download complete';
+          _lastResult =
+              'Saved "$artist - $title.$fileExt" + cover.jpg. Rescan in Poweramp.';
+        });
+      }
+    } catch (e) {
+      setState(() => _status = 'YouTube error: $e');
+    } finally {
+      yt.close();
       setState(() => _busy = false);
     }
   }
@@ -930,10 +1099,10 @@ class _OrganizerHomeState extends State<OrganizerHome> {
                     ),
                     const Spacer(),
                     IconButton(
-                      onPressed: _busy ? null : _openBandcampSheet,
+                      onPressed: _busy ? null : _openDownloadSheet,
                       icon: const Icon(Icons.download_rounded,
                           color: AppPalette.textPrimary),
-                      tooltip: 'Bandcamp Downloader',
+                      tooltip: 'Bandcamp / YouTube Downloader',
                       style: IconButton.styleFrom(
                         backgroundColor: AppPalette.surface,
                         side: const BorderSide(color: AppPalette.border),
