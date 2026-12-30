@@ -10,6 +10,7 @@ dependencies:
   flutter:
     sdk: flutter
   cupertino_icons: ^1.0.8
+  youtube_explode_dart: ^3.1.0
   http: ^1.2.2
   audio_metadata_reader: ^1.8.1
   file_picker: ^10.3.10
