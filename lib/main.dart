@@ -575,8 +575,18 @@ class _OrganizerHomeState extends State<OrganizerHome> {
           setState(() => _status =
               'Downloading ($numStr / ${videos.length}): ${v.title}…');
 
-          final manifest = await yt.videos.streamsClient.getManifest(v.id);
-          final audioStreamInfo = manifest.audioOnly.withHighestBitrate();
+          final manifest = await yt.videos.streamsClient.getManifest(
+            v.id,
+            ytClients: [
+              YoutubeApiClient.safari,
+              YoutubeApiClient.androidVr,
+            ],
+          );
+          final audioStreams = manifest.audioOnly;
+          if (audioStreams.isEmpty) {
+            throw Exception('No audio-only stream available for ${v.title}');
+          }
+          final audioStreamInfo = audioStreams.withHighestBitrate();
           final ext = audioStreamInfo.container.name;
           final fileExt = ext == 'mp4' ? 'm4a' : ext;
 
@@ -611,7 +621,8 @@ class _OrganizerHomeState extends State<OrganizerHome> {
               'Saved $saved track(s) + cover.jpg to "$folderName". Rescan in Poweramp.';
         });
       } else {
-        final video = await yt.videos.get(normalizedUrl);
+        final videoId = VideoId(normalizedUrl);
+        final video = await yt.videos.get(videoId);
         final artist = _sanitize(video.author);
         final title = _sanitize(video.title);
         final folderName = _sanitize('$artist - $title');
@@ -633,8 +644,18 @@ class _OrganizerHomeState extends State<OrganizerHome> {
         }
 
         setState(() => _status = 'Fetching audio stream…');
-        final manifest = await yt.videos.streamsClient.getManifest(video.id);
-        final audioStreamInfo = manifest.audioOnly.withHighestBitrate();
+        final manifest = await yt.videos.streamsClient.getManifest(
+          video.id,
+          ytClients: [
+            YoutubeApiClient.safari,
+            YoutubeApiClient.androidVr,
+          ],
+        );
+        final audioStreams = manifest.audioOnly;
+        if (audioStreams.isEmpty) {
+          throw Exception('No audio-only stream available for this video');
+        }
+        final audioStreamInfo = audioStreams.withHighestBitrate();
         final ext = audioStreamInfo.container.name;
         final fileExt = ext == 'mp4' ? 'm4a' : ext;
 
@@ -655,8 +676,9 @@ class _OrganizerHomeState extends State<OrganizerHome> {
               'Saved "$artist - $title.$fileExt" + cover.jpg. Rescan in Poweramp.';
         });
       }
-    } catch (e) {
-      setState(() => _status = 'YouTube error: $e');
+    } catch (e, st) {
+      final firstLine = st.toString().split('\n').take(3).join('\n');
+      setState(() => _status = 'YouTube error: $e\n$firstLine');
     } finally {
       yt.close();
       setState(() => _busy = false);
